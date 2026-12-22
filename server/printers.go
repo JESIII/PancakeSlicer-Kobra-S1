@@ -55,7 +55,7 @@ type PrinterConfig struct {
 var connectionKinds = map[string]string{
 	"bambu-lan": "Bambu Lab (LAN)", "bambu-connect": "Bambu Connect", "moonraker": "Klipper (Moonraker)",
 	"octoprint": "OctoPrint", "prusalink": "PrusaLink", "duet": "Duet (RepRapFirmware)", "flashforge": "Flashforge (LAN)",
-	"creality": "Creality (LAN)", "elegoolink": "Elegoo Link", "repetier": "Repetier Server",
+	"creality": "Creality (LAN)", "anycubic": "Anycubic (LAN)", "elegoolink": "Elegoo Link", "repetier": "Repetier Server",
 }
 
 type ConnectionView struct {
@@ -171,13 +171,20 @@ func (p *PrinterConfig) validate(resources string) error {
 		if p.URL != "" || p.TLS != "" || p.Serial != "" {
 			return errors.New("Creality LAN printers use the Host IP field instead of a URL.")
 		}
+	case "anycubic":
+		if p.Host == "" || strings.ContainsAny(p.Host, "/:@ ") && net.ParseIP(p.Host) == nil {
+			return errors.New("Host must be your printer's IP address or hostname.")
+		}
+		if p.URL != "" || p.TLS != "" || p.Serial != "" {
+			return errors.New("Anycubic LAN printers use the Host IP field instead of a URL.")
+		}
 	case "bambu-connect":
 		if p.URL != "" || p.Host != "" || p.TLS != "" {
 			return errors.New("Bambu Connect doesn't need an IP address or URL.")
 		}
 		return nil
 	default:
-		return errors.New("kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet, flashforge, creality, elegoolink or repetier")
+		return errors.New("kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet, flashforge, creality, anycubic, elegoolink or repetier")
 	}
 	switch p.TLS {
 	case "", "system", "bambu-ca", "tofu":
@@ -828,6 +835,8 @@ func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j 
 			message, err = sendFlashforge(ctx, u)
 		case "creality":
 			message, err = sendCreality(ctx, u)
+		case "anycubic":
+			message, err = sendAnycubic(ctx, u)
 		case "elegoolink":
 			message, err = sendElegoo(ctx, u)
 		default:

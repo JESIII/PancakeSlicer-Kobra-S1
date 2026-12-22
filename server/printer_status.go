@@ -282,6 +282,8 @@ func (h *statusHub) run(ctx context.Context, mon *monitor) {
 				err = pollFlashforge(ctx, p, publish, mon.poke)
 			case "creality":
 				err = pollCreality(ctx, p, publish, mon.poke)
+			case "anycubic":
+				err = pollAnycubic(ctx, p, publish, mon.poke)
 			default:
 				err = pollHost(ctx, p, secret, publish, mon.poke)
 			}
