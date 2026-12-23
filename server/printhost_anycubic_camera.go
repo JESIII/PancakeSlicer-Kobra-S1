@@ -93,7 +93,23 @@ func anycubicCamera(ctx context.Context, p *PrinterConfig, camera cameraSource, 
 				}
 			}
 		}()
+		pingDone := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(anycubicPingInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-pingDone:
+					return
+				case <-ticker.C:
+					if err := mqtt.ping(); err != nil {
+						return
+					}
+				}
+			}
+		}()
 		defer func() {
+			close(pingDone)
 			if started {
 				_, _ = anycubicPublishEnvelope(mqtt, sess, "video", "stopCapture", nil)
 			}

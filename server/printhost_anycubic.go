@@ -28,9 +28,10 @@ import (
 )
 
 const (
-	anycubicInfoPort   = "18910"
-	anycubicBrokerPort = "9883"
-	anycubicTopicRoot  = "anycubic/anycubicCloud/v1"
+	anycubicInfoPort     = "18910"
+	anycubicBrokerPort   = "9883"
+	anycubicTopicRoot    = "anycubic/anycubicCloud/v1"
+	anycubicPingInterval = 25 * time.Second
 )
 
 type anycubicInfo struct {
@@ -97,6 +98,7 @@ type anycubicInfoReport struct {
 	AuxFanSpeed    *float64         `json:"aux_fan_speed_pct"`
 	BoxFanLevel    *float64         `json:"box_fan_level"`
 	Project        *anycubicProject `json:"project"`
+	LastProject    *anycubicProject `json:"last_project"`
 }
 
 type anycubicFanReport struct {
@@ -159,6 +161,7 @@ type anycubicState struct {
 	fans          map[string]float64
 	light         *bool
 	project       *anycubicProject
+	lastProject   *anycubicProject
 	hasInfo       bool
 	errCode       int
 	errMsg        string
@@ -769,10 +772,6 @@ func anycubicWaitCommand(c *anycubicMQTT, kind, action, msgid string, timeout ti
 		return env.Action == action || env.Action == "report"
 	})
 	if err != nil {
-		var ce *connError
-		if errors.As(err, &ce) && ce.stage == "timeout" {
-			return nil
-		}
 		return err
 	}
 	return anycubicEnvelopeFailure(env)
@@ -881,6 +880,10 @@ func (s *anycubicState) applyInfo(r *anycubicInfoReport) {
 		p := *r.Project
 		s.project = &p
 	}
+	if r.LastProject != nil {
+		p := *r.LastProject
+		s.lastProject = &p
+	}
 }
 
 func (s *anycubicState) applyFan(r *anycubicFanReport) {
@@ -965,7 +968,11 @@ func (s *anycubicState) status() PrinterStatus {
 	if s.errCode != 0 {
 		st.Messages = []PrinterMessage{{Code: strconv.Itoa(s.errCode), Message: s.errMsg}}
 	}
-	if p := s.project; p != nil {
+	project := s.project
+	if project == nil && !strings.EqualFold(s.printerState, "busy") {
+		project = s.lastProject
+	}
+	if p := project; p != nil {
 		state := strings.ToLower(strings.TrimSpace(p.State))
 		status := 0
 		if p.PrintStatus != nil {
@@ -974,10 +981,11 @@ func (s *anycubicState) status() PrinterStatus {
 		switch {
 		case p.Pause != nil && *p.Pause == 1 || state == "paused":
 			st.State = "paused"
+		case strings.Contains(state, "stop") || strings.Contains(state, "cancel") || status == 3:
+			st.State = "idle"
+			st.Detail = "cancelled"
 		case status == 2 || state == "finished" || state == "complete" || state == "completed":
 			st.State = "finished"
-		case status == 3 || strings.Contains(state, "stop") || strings.Contains(state, "cancel"):
-			st.State = "idle"
 		case state == "failed" || state == "error" || strings.Contains(state, "fail"):
 			st.State = "failed"
 		case status == 1 || state == "printing" || state == "resume" || state == "resuming":
@@ -991,10 +999,10 @@ func (s *anycubicState) status() PrinterStatus {
 		default:
 			st.State = "printing"
 		}
+		if p.Filename != "" {
+			st.File = path.Base(strings.ReplaceAll(p.Filename, "\\", "/"))
+		}
 		if st.State == "printing" || st.State == "paused" || st.State == "busy" {
-			if p.Filename != "" {
-				st.File = path.Base(strings.ReplaceAll(p.Filename, "\\", "/"))
-			}
 			if p.Progress != nil {
 				st.Progress = ptr(min(1, max(0, *p.Progress/100)))
 			}
@@ -1162,7 +1170,7 @@ func pollAnycubic(ctx context.Context, p *PrinterConfig, publish func(PrinterSta
 	var state anycubicState
 	lastHeard := time.Now()
 	nextQuery := time.Now().Add(10 * time.Second)
-	nextPing := time.Now().Add(25 * time.Second)
+	nextPing := time.Now().Add(anycubicPingInterval)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -1187,7 +1195,7 @@ func pollAnycubic(ctx context.Context, p *PrinterConfig, publish func(PrinterSta
 				if err := mqtt.ping(); err != nil {
 					return err
 				}
-				nextPing = now.Add(25 * time.Second)
+				nextPing = now.Add(anycubicPingInterval)
 			}
 			if now.Sub(lastHeard) > 45*time.Second && now.Sub(querySentAt) > 15*time.Second {
 				return errors.New("The printer stopped answering on the LAN.")
@@ -1408,7 +1416,7 @@ func anycubicReadFilaments(f *os.File, size int64) []anycubicFilament {
 		case "filament_colour":
 			colors = strings.Split(val, ";")
 		case "filament used [mm]":
-			used = strings.Split(val, ";")
+			used = strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == ';' })
 		}
 	}
 	count := len(types)
@@ -1510,9 +1518,14 @@ func anycubicAMS(mqtt *anycubicMQTT, sess *anycubicSession, filaments []anycubic
 		wantFam := anycubicFamily(f.material)
 		var best *anycubicACESlot
 		bestScore := math.MaxFloat64
+		matchedUsed := false
 		for i := range box.Slots {
 			slot := &box.Slots[i]
 			if wantFam != "" && (slot.Type == "" || anycubicFamily(slot.Type) != wantFam) {
+				continue
+			}
+			if usedSlots[slot.Index] {
+				matchedUsed = true
 				continue
 			}
 			score := float64(slot.Index) * 0.001
@@ -1531,14 +1544,14 @@ func anycubicAMS(mqtt *anycubicMQTT, sess *anycubicSession, filaments []anycubic
 			}
 		}
 		if best == nil {
+			if matchedUsed {
+				return nil, errors.New("Each filament in the print needs its own ACE unit slot.")
+			}
 			name := strings.TrimSpace(f.material)
 			if name == "" {
 				name = "matching filament"
 			}
 			return nil, fmt.Errorf("Load %s in the ACE unit before starting this print.", name)
-		}
-		if usedSlots[best.Index] {
-			return nil, errors.New("Each filament in the print needs its own ACE unit slot.")
 		}
 		usedSlots[best.Index] = true
 		slotColor := [3]int{255, 255, 255}
@@ -1588,8 +1601,11 @@ func sendAnycubic(ctx context.Context, u *upload) (string, error) {
 			return "", err
 		}
 		info, err := anycubicQueryInfo(mqtt, sess, 4*time.Second)
-		if err == nil && (info.Project != nil || strings.EqualFold(info.State, "busy")) {
-			err = &connError{"busy", "The printer is busy; wait for its current job to finish."}
+		if err == nil {
+			st := (&anycubicState{printerState: info.State, project: info.Project}).status()
+			if st.State == "printing" || st.State == "paused" || st.State == "busy" {
+				err = &connError{"busy", "The printer is busy; wait for its current job to finish."}
+			}
 		}
 		if err == nil {
 			ams, err = anycubicAMS(mqtt, sess, filaments)
@@ -1651,12 +1667,17 @@ func sendAnycubic(ctx context.Context, u *upload) (string, error) {
 		return "", err
 	}
 	if err := anycubicWaitCommand(mqtt, "print", "start", msgid, 10*time.Second); err != nil {
+		var ce *connError
+		if errors.As(err, &ce) && ce.stage == "timeout" {
+			u.outcome = "unconfirmed"
+			return u.placed() + ", though " + u.printer.Name + " hasn't said it started printing yet—check its screen before sending again.", nil
+		}
 		return "", err
 	}
-	message := "Uploaded " + u.filename + " to " + u.printer.Name + " and started printing."
+	message := u.placed() + " and started printing."
 	if u.options.filamentDrying && dryBox >= 0 {
 		if err := anycubicStartDrying(mqtt, sess, dryBox, u.options.dryingTemperature, u.options.dryingDuration); err != nil {
-			message += " Filament drying couldn't start: " + err.Error() + "."
+			message += " Filament drying couldn't start: " + strings.TrimSuffix(err.Error(), ".") + "."
 		} else {
 			message += " Filament drying started."
 		}
