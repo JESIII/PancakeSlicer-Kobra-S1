@@ -146,6 +146,8 @@ var failureTexts = map[string]failureText{
 	"cut_needs_plane_z":                    {Text: "cut needs a plane Z or X,Y,Z,NX,NY,NZ with a nonzero normal and cut_keep upper, lower or both"},
 	"cut_requires_one_stl":                 {Text: "cut requires one STL without plate JSON or project output"},
 	"didnt_receive_video_frame":            {Text: "Didn't receive a video frame from the camera—check your access code and make sure LAN Liveview is enabled on the printer."},
+	"drying_duration_out_of_range":         {Text: "Filament drying time must be between 1 minute and 24 hours."},
+	"drying_temperature_out_of_range":      {Text: "Filament drying temperature must be between 30 and 55 °C for the ACE unit."},
 	"digests_must_lowercase_hex":           {Text: "digests must be lowercase hex SHA-256"},
 	"download_link_has_expired":            {Text: "That download link has expired—please slice or export again."},
 	"draco_bits_must_drc":                  {Text: "draco_bits must be 0 to 30, for drc only"},

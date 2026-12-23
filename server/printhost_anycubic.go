@@ -1572,6 +1572,7 @@ func sendAnycubic(ctx context.Context, u *upload) (string, error) {
 	filaments := anycubicReadFilaments(u.file, u.size)
 	var ams map[string]any
 	var dev *anycubicDevice
+	dryBox := -1
 	if u.start {
 		sess, err := anycubicHandshake(ctx, u.printer)
 		if err != nil {
@@ -1592,6 +1593,9 @@ func sendAnycubic(ctx context.Context, u *upload) (string, error) {
 		}
 		if err == nil {
 			ams, err = anycubicAMS(mqtt, sess, filaments)
+		}
+		if err == nil && u.options.filamentDrying {
+			dryBox, err = anycubicDryingBox(mqtt, sess)
 		}
 		mqtt.close()
 		if err != nil {
@@ -1624,20 +1628,23 @@ func sendAnycubic(ctx context.Context, u *upload) (string, error) {
 	if err := mqtt.subscribe(sess.reportTopic()); err != nil {
 		return "", err
 	}
+	taskSettings := map[string]any{
+		"ai_detect":              boolInt(u.options.aiDetect),
+		"camera_timelapse":       boolInt(u.options.timelapse),
+		"auto_leveling":          boolInt(u.options.bedLeveling),
+		"vibration_compensation": boolInt(u.options.vibrationCali),
+		"flow_calibration":       boolInt(u.options.flowCali),
+	}
 	data := map[string]any{
-		"taskid":       "-1",
-		"filename":     stored,
-		"filepath":     "/",
-		"filetype":     1,
-		"file_key":     "",
-		"file_name":    "",
-		"project_type": 1,
-		"task_settings": map[string]any{
-			"ai_detect":        0,
-			"camera_timelapse": 0,
-			"auto_leveling":    1,
-		},
-		"ams_settings": ams,
+		"taskid":        "-1",
+		"filename":      stored,
+		"filepath":      "/",
+		"filetype":      1,
+		"file_key":      "",
+		"file_name":     "",
+		"project_type":  1,
+		"task_settings": taskSettings,
+		"ams_settings":  ams,
 	}
 	msgid, err := anycubicPublishEnvelope(mqtt, sess, "print", "start", data)
 	if err != nil {
@@ -1646,7 +1653,57 @@ func sendAnycubic(ctx context.Context, u *upload) (string, error) {
 	if err := anycubicWaitCommand(mqtt, "print", "start", msgid, 10*time.Second); err != nil {
 		return "", err
 	}
-	return "Uploaded " + u.filename + " to " + u.printer.Name + " and started printing.", nil
+	message := "Uploaded " + u.filename + " to " + u.printer.Name + " and started printing."
+	if u.options.filamentDrying && dryBox >= 0 {
+		if err := anycubicStartDrying(mqtt, sess, dryBox, u.options.dryingTemperature, u.options.dryingDuration); err != nil {
+			message += " Filament drying couldn't start: " + err.Error() + "."
+		} else {
+			message += " Filament drying started."
+		}
+	}
+	return message, nil
+}
+
+func anycubicDryingBox(mqtt *anycubicMQTT, sess *anycubicSession) (int, error) {
+	per, err := anycubicQueryPeripherie(mqtt, sess, 4*time.Second)
+	if err != nil {
+		return -1, err
+	}
+	if per.MultiColorBox == 0 {
+		return -1, errors.New("This printer has no ACE unit to dry filament.")
+	}
+	boxes, err := anycubicQueryACE(mqtt, sess, 4*time.Second)
+	if err != nil {
+		return -1, err
+	}
+	if len(boxes) == 0 {
+		return -1, errors.New("Couldn't find the ACE unit to dry filament.")
+	}
+	for _, box := range boxes {
+		if box.ID == 0 {
+			return box.ID, nil
+		}
+	}
+	return boxes[0].ID, nil
+}
+
+func anycubicStartDrying(mqtt *anycubicMQTT, sess *anycubicSession, box, temperature, duration int) error {
+	data := map[string]any{
+		"multi_color_box": []any{map[string]any{
+			"id": box,
+			"drying_status": map[string]any{
+				"status":      1,
+				"target_temp": temperature,
+				"duration":    duration,
+				"remain_time": nil,
+			},
+		}},
+	}
+	msgid, err := anycubicPublishEnvelope(mqtt, sess, "multiColorBox", "setDry", data)
+	if err != nil {
+		return err
+	}
+	return anycubicWaitCommand(mqtt, "multiColorBox", "setDry", msgid, 5*time.Second)
 }
 
 func anycubicCommandConnection(ctx context.Context, p *PrinterConfig) (*anycubicSession, *anycubicMQTT, error) {

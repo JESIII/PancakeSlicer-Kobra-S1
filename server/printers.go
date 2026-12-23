@@ -609,14 +609,18 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Printer       string   `json:"printer"`
-		Start         *bool    `json:"start"`
-		Filename      string   `json:"filename"`
-		BedLeveling   *bool    `json:"bed_leveling"`
-		FlowCali      bool     `json:"flow_cali"`
-		Timelapse     bool     `json:"timelapse"`
-		VibrationCali *bool    `json:"vibration_cali"`
-		Override      []string `json:"override"`
+		Printer           string   `json:"printer"`
+		Start             *bool    `json:"start"`
+		Filename          string   `json:"filename"`
+		BedLeveling       *bool    `json:"bed_leveling"`
+		FlowCali          bool     `json:"flow_cali"`
+		Timelapse         bool     `json:"timelapse"`
+		VibrationCali     *bool    `json:"vibration_cali"`
+		AIDetect          *bool    `json:"ai_detect"`
+		FilamentDrying    *bool    `json:"filament_drying"`
+		DryingTemperature *int     `json:"drying_temperature"`
+		DryingDuration    *int     `json:"drying_duration"`
+		Override          []string `json:"override"`
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
 	if err != nil {
@@ -700,6 +704,27 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 		}
 		amsMapping, amsMapping2 = v0, v1
 	}
+	bedLeveling := body.BedLeveling == nil && p.Kind != "elegoolink" && p.Kind != "anycubic" || body.BedLeveling != nil && *body.BedLeveling
+	vibrationCali := body.VibrationCali == nil && p.Kind != "anycubic" || body.VibrationCali != nil && *body.VibrationCali
+	aiDetect := body.AIDetect != nil && *body.AIDetect
+	filamentDrying := body.FilamentDrying != nil && *body.FilamentDrying
+	dryingTemperature, dryingDuration := 45, 240
+	if body.DryingTemperature != nil {
+		dryingTemperature = *body.DryingTemperature
+	}
+	if body.DryingDuration != nil {
+		dryingDuration = *body.DryingDuration
+	}
+	if filamentDrying && p.Kind == "anycubic" {
+		if dryingTemperature < 30 || dryingTemperature > 55 {
+			fail(w, 400, "drying_temperature_out_of_range")
+			return
+		}
+		if dryingDuration < 1 || dryingDuration > 1440 {
+			fail(w, 400, "drying_duration_out_of_range")
+			return
+		}
+	}
 	client := s.clientIP(r)
 	if ok, retry := s.sends.allow(client); !ok {
 		w.Header().Set("Retry-After", fmt.Sprint(min(retry, 86400)))
@@ -757,7 +782,9 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 	m.history.record(view)
 	m.hub.changed()
 	audit(map[string]any{"event": "send_accepted", "job_id": j.ID, "printer": p.Printer, "kind": p.Kind, "client": client, "start_print": start, "bytes": st.Size()})
-	options := bambuOptions{bedLeveling: body.BedLeveling == nil && p.Kind != "elegoolink" || body.BedLeveling != nil && *body.BedLeveling, flowCali: body.FlowCali, timelapse: body.Timelapse, vibrationCali: body.VibrationCali == nil || *body.VibrationCali, amsMapping: amsMapping, amsMapping2: amsMapping2}
+	options := bambuOptions{bedLeveling: bedLeveling, flowCali: body.FlowCali, timelapse: body.Timelapse, vibrationCali: vibrationCali,
+		aiDetect: aiDetect, filamentDrying: filamentDrying, dryingTemperature: dryingTemperature, dryingDuration: dryingDuration,
+		amsMapping: amsMapping, amsMapping2: amsMapping2}
 	for _, t := range amsMapping {
 		options.useAMS = options.useAMS || t >= 0
 	}
@@ -799,6 +826,8 @@ func (u *upload) placed() string {
 
 type bambuOptions struct {
 	bedLeveling, flowCali, timelapse, vibrationCali, useAMS bool
+	aiDetect, filamentDrying                                bool
+	dryingTemperature, dryingDuration                       int
 	amsMapping                                              []int
 	amsMapping2                                             []bambuTrayAddress
 }
